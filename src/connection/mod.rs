@@ -156,11 +156,14 @@ pub struct VoiceServerInfo {
 
 impl VoiceServerInfo {
     fn ws_url(&self) -> String {
-        let host = self
+        let endpoint = self
             .endpoint
-            .trim_start_matches("wss://")
-            .trim_start_matches("ws://");
-        format!("wss://{host}/?v=8")
+            .split_once("://")
+            .map_or(self.endpoint.as_str(), |(_, rest)| rest);
+        // Newer voice servers send a per-server path, which must be kept; only a bare host gets
+        // the root path.
+        let (host, path) = endpoint.split_once('/').unwrap_or((endpoint, ""));
+        format!("wss://{host}/{path}?v=8")
     }
 }
 
@@ -579,6 +582,20 @@ mod tests {
         assert_eq!(
             info("wss://region.discord.media").ws_url(),
             "wss://region.discord.media/?v=8"
+        );
+        // Newer voice servers send "host:port/path"; the path must survive, without adding a
+        // trailing slash in front of the version query.
+        assert_eq!(
+            info("eeu.discord.media:443/1457095596061098167").ws_url(),
+            "wss://eeu.discord.media:443/1457095596061098167?v=8"
+        );
+        assert_eq!(
+            info("wss://eeu.discord.media:443/1457095596061098167").ws_url(),
+            "wss://eeu.discord.media:443/1457095596061098167?v=8"
+        );
+        assert_eq!(
+            info("eeu.discord.media:443/1457095596061098167/").ws_url(),
+            "wss://eeu.discord.media:443/1457095596061098167/?v=8"
         );
     }
 
