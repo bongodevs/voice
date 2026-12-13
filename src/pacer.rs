@@ -167,18 +167,17 @@ impl<P: OpusFrameProvider, S: FrameSink> FramePacer<P, S> {
     /// Process exactly one frame slot (no internal sleep). Callers that want to control timing
     /// themselves can drive this; most should use [`run`](Self::run).
     pub async fn tick(&mut self) -> io::Result<PacerStatus> {
+        // A negotiated DAVE session must wait for the MLS group before sending. Pulling a frame
+        // meanwhile would consume audio that can only be replaced with silence, so playback starts
+        // mid-track; leave the provider and the speaking state untouched instead.
+        if self.dave_enabled && !self.dave.is_ready() {
+            return Ok(PacerStatus::Idle);
+        }
         if let Some(frame) = self.provider.provide() {
             self.set_speaking(true);
             self.silence_left = SILENCE_FRAME_COUNT;
-            // A negotiated DAVE session waits for the MLS group before sending real audio; until
-            // then the slot carries the Opus silence frame, never plaintext.
-            let payload: &[u8] = if self.dave_enabled && !self.dave.is_ready() {
-                &OPUS_SILENCE_FRAME
-            } else {
-                &frame
-            };
             // `false` => active-group encryption failed; drop the frame rather than leak plaintext.
-            if self.build_packet(payload) {
+            if self.build_packet(&frame) {
                 self.send().await?;
             } else {
                 // Dropped frames still occupy their 20 ms slot: keep the RTP clock on wall time.
@@ -285,23 +284,43 @@ mod tests {
         );
     }
 
-    // A negotiated DAVE session must not send real audio in the clear while the MLS group is
-    // still inactive; it sends the Opus silence frame in the same slot instead.
+    // Frames pulled before the MLS key ratchet is ready could only be replaced with silence, which
+    // cuts off the start of playback; the slot must pass without touching the provider.
     #[tokio::test]
-    async fn negotiated_dave_sends_silence_until_the_group_is_ready() {
+    async fn a_not_ready_dave_session_reads_no_frames() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+
         let sink = VecSink::new();
-        let mut frames = vec![bytes::Bytes::from_static(b"audio")];
+        let pulls = std::sync::Arc::new(AtomicUsize::new(0));
+        let frames = std::sync::Arc::new(Mutex::new(vec![bytes::Bytes::from_static(b"audio")]));
         let dave = DaveEncryptor::new(1, 2).expect("create session");
-        let mut pacer = FramePacer::new(move || frames.pop(), sink.clone(), dave, 0x1234);
+        let mut pacer = FramePacer::new(
+            {
+                let pulls = std::sync::Arc::clone(&pulls);
+                let frames = std::sync::Arc::clone(&frames);
+                move || {
+                    pulls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    frames.lock().map(|mut frames| frames.pop()).ok().flatten()
+                }
+            },
+            sink.clone(),
+            dave,
+            0x1234,
+        );
         pacer.set_dave_enabled(true);
 
-        assert_eq!(pacer.tick().await.unwrap(), PacerStatus::Sent);
-        let packet = sink.packets().pop().expect("packet");
-        assert_eq!(
-            &packet[RTP_HEADER_LEN..],
-            &OPUS_SILENCE_FRAME,
-            "plaintext audio leaked before DAVE was ready"
+        assert_eq!(pacer.tick().await.unwrap(), PacerStatus::Idle);
+        assert_eq!(pulls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(
+            sink.is_empty(),
+            "nothing may go out before the group exists"
         );
+        assert!(
+            !pacer.is_speaking(),
+            "the slot must not flip speaking either"
+        );
+        assert_eq!(frames.lock().map(|f| f.len()).unwrap_or(0), 1);
     }
 
     // Without DAVE there is no group to wait for, so the frame passes through unchanged.
