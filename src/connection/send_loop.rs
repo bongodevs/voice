@@ -40,7 +40,11 @@ pub(super) async fn send_loop<P>(
     pacer.on_speaking(move |speaking| {
         // Keep the shared flag in sync so the gateway task can re-announce it on op 11/12.
         speaking_flag.store(speaking, Ordering::Relaxed);
-        let _ = speaking_tx.send(speaking_message(speaking, ssrc));
+        // Only the start is announced; the reference leaves the stop op off by default, and clients
+        // stop speaking as soon as the audio stream goes quiet.
+        if speaking {
+            let _ = speaking_tx.send(speaking_message(true, ssrc));
+        }
     });
 
     // Pending protocol-version transitions, keyed by transition id (set on prepare, applied on
