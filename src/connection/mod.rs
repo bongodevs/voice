@@ -1,7 +1,7 @@
 //! A live Discord voice connection: gateway v8 WebSocket, UDP transport, DAVE end-to-end
 //! encryption, and the 20 ms send loop.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;

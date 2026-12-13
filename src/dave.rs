@@ -35,13 +35,15 @@ impl DaveEncryptor {
     /// meant an allocation and a copy per frame — 50/s per player — that the caller then copied a
     /// second time into its RTP packet. Writing straight into that packet leaves one copy.
     pub fn encrypt_into(&mut self, packet: &[u8], out: &mut Vec<u8>) -> bool {
+        // Without a key there is nothing to encrypt with: pass the frame through before a group
+        // exists and after a downgrade to v0, where transport-only encryption applies.
+        if !self.session.can_encrypt() {
+            out.extend_from_slice(packet);
+            return true;
+        }
         match self.session.encrypt_opus(packet) {
             Ok(encrypted) => {
                 out.extend_from_slice(&encrypted);
-                true
-            }
-            Err(_) if !self.session.is_ready() => {
-                out.extend_from_slice(packet);
                 true
             }
             Err(_) => false,

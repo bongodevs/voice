@@ -1,11 +1,9 @@
 use super::builders::{dave_binary, transition_ready_message};
 use super::*;
-use crate::dave::davey::errors::ProcessCommitError;
 
 /// Apply one DAVE event to the session and emit any required gateway response.
 pub(super) fn handle_dave_event(
     dave: &mut DaveEncryptor,
-    pending: &mut HashMap<u64, u16>,
     roster: &mut HashSet<u64>,
     event: DaveEvent,
     ws_tx: &mpsc::UnboundedSender<Message>,
@@ -45,17 +43,22 @@ pub(super) fn handle_dave_event(
             protocol_version,
             transition_id,
         } => {
-            pending.insert(transition_id, protocol_version);
+            // davey applies transition 0 (the initial handshake) inside `prepare_transition`.
+            if let Err(error) = dave
+                .session_mut()
+                .prepare_transition(transition_id as u16, protocol_version)
+            {
+                tracing::warn!(transition_id, %error, "DAVE: failed to prepare transition");
+            }
             // Transition 0 is the initial handshake and is not acknowledged.
             if transition_id != 0 {
                 let _ = ws_tx.send(transition_ready_message(transition_id));
             }
         }
         DaveEvent::ExecuteTransition { transition_id } => {
-            // A v0 downgrade tears the group down; an upgrade already installed the new epoch's
-            // ratchet in `process_commit`.
-            if pending.remove(&transition_id) == Some(0) {
-                dave.reset();
+            // op 21 only prepared a non-zero id; the keys switch now.
+            if let Err(error) = dave.session_mut().execute_transition(transition_id as u16) {
+                tracing::warn!(transition_id, %error, "DAVE: failed to execute transition");
             }
         }
         DaveEvent::PrepareEpoch {
@@ -142,15 +145,19 @@ pub(super) fn handle_dave_binary(
                 return;
             };
             match dave.session_mut().process_commit(commit) {
-                Ok(()) => {
-                    tracing::debug!(transition_id, "DAVE: commit processed");
-                    send_transition_ready(transition_id, ws_tx);
-                }
-                // A commit that lands before our own join finishes (`PendingGroup`, `NoGroup`) is a
-                // routine broadcast; treating it as invalid loops op 31 and leaves us in plaintext.
-                Err(error @ (ProcessCommitError::NoGroup | ProcessCommitError::PendingGroup)) => {
-                    tracing::debug!(transition_id, %error, "DAVE: commit ignored");
-                }
+                // `false` is a routine broadcast that lands before our own join finishes; treating
+                // it as invalid loops op 31 and leaves us in plaintext.
+                Ok(false) => tracing::debug!(transition_id, "DAVE: commit ignored"),
+                Ok(true) => match prepare_transition(dave, transition_id) {
+                    Ok(()) => {
+                        tracing::debug!(transition_id, "DAVE: commit processed");
+                        send_transition_ready(transition_id, ws_tx);
+                    }
+                    Err(error) => {
+                        tracing::warn!(transition_id, %error, "DAVE: failed to prepare transition");
+                        recover_from_invalid(dave, transition_id, ws_tx);
+                    }
+                },
                 Err(error) => {
                     tracing::warn!(transition_id, %error, "DAVE: invalid commit, requesting re-add");
                     recover_from_invalid(dave, transition_id, ws_tx);
@@ -161,22 +168,50 @@ pub(super) fn handle_dave_binary(
             let Some((transition_id, welcome)) = strip_transition_id(payload) else {
                 return;
             };
-            match dave.session_mut().process_welcome(welcome) {
-                Ok(()) => {
-                    tracing::debug!(transition_id, "DAVE: welcome processed, group active");
-                    send_transition_ready(transition_id, ws_tx);
-                }
-                // No reinit here: a duplicate welcome fails with `AlreadyInGroup`, and resetting
-                // would tear down the group we are already encrypting with.
+            // davey rejects a welcome naming a user the gateway never announced.
+            let expected = expected_user_ids(roster, dave.session().user_id());
+            match dave.session_mut().process_welcome(welcome, Some(&expected)) {
+                Ok(()) => match prepare_transition(dave, transition_id) {
+                    Ok(()) => {
+                        tracing::debug!(transition_id, "DAVE: welcome processed, group active");
+                        send_transition_ready(transition_id, ws_tx);
+                    }
+                    Err(error) => {
+                        tracing::warn!(transition_id, %error, "DAVE: failed to prepare transition");
+                        reject_welcome(dave, transition_id, ws_tx);
+                    }
+                },
+                // No reinit here: a duplicate welcome would tear down the group we are already
+                // encrypting with, so only report it and ask to be re-added.
                 Err(error) => {
                     tracing::warn!(transition_id, %error, "DAVE: invalid welcome, requesting re-add");
-                    let _ = ws_tx.send(invalid_commit_welcome_message(transition_id));
-                    send_key_package(dave, ws_tx);
+                    reject_welcome(dave, transition_id, ws_tx);
                 }
             }
         }
         _ => {}
     }
+}
+
+/// Hand a processed epoch to davey so its keys switch when the gateway sends op 22. davey applies
+/// transition 0 itself, inside `prepare_transition`.
+fn prepare_transition(
+    dave: &mut DaveEncryptor,
+    transition_id: u16,
+) -> Result<(), crate::dave::davey::errors::TransitionError> {
+    let protocol_version = dave.session().protocol_version().get();
+    dave.session_mut()
+        .prepare_transition(transition_id, protocol_version)
+}
+
+/// Report a welcome we could not apply, then re-send our key package so the gateway re-adds us.
+fn reject_welcome(
+    dave: &mut DaveEncryptor,
+    transition_id: u16,
+    ws_tx: &mpsc::UnboundedSender<Message>,
+) {
+    let _ = ws_tx.send(invalid_commit_welcome_message(transition_id));
+    send_key_package(dave, ws_tx);
 }
 
 /// Ack an applied commit or welcome so the gateway can complete the transition for the whole
@@ -253,7 +288,6 @@ mod tests {
     #[test]
     fn roster_tracks_gateway_users_and_always_expects_self() {
         let mut dave = DaveEncryptor::new(7, 9).expect("create session");
-        let mut pending = HashMap::new();
         let mut roster = HashSet::new();
         let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
 
@@ -263,7 +297,7 @@ mod tests {
             },
             DaveEvent::UserDisconnected { user_id: 1 },
         ] {
-            handle_dave_event(&mut dave, &mut pending, &mut roster, event, &ws_tx);
+            handle_dave_event(&mut dave, &mut roster, event, &ws_tx);
         }
         assert_eq!(roster, HashSet::from([2]));
 
@@ -277,13 +311,11 @@ mod tests {
     #[test]
     fn a_prepare_epoch_uses_the_announced_version() {
         let mut dave = DaveEncryptor::new(7, 9).expect("create session");
-        let mut pending = HashMap::new();
         let mut roster = HashSet::new();
         let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
 
         handle_dave_event(
             &mut dave,
-            &mut pending,
             &mut roster,
             DaveEvent::PrepareEpoch {
                 protocol_version: 0,
@@ -298,7 +330,6 @@ mod tests {
 
         handle_dave_event(
             &mut dave,
-            &mut pending,
             &mut roster,
             DaveEvent::PrepareEpoch {
                 protocol_version: 1,

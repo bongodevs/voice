@@ -47,9 +47,6 @@ pub(super) async fn send_loop<P>(
         }
     });
 
-    // Pending protocol-version transitions, keyed by transition id (set on prepare, applied on
-    // execute).
-    let mut pending: HashMap<u64, u16> = HashMap::new();
     // Users the gateway announced via op 11/13, used to validate MLS Add proposals.
     let mut roster: HashSet<u64> = HashSet::new();
     let mut dave_open = true;
@@ -144,13 +141,7 @@ pub(super) async fn send_loop<P>(
                                 }
                             }
                         }
-                        handle_dave_event(
-                            pacer.dave_mut(),
-                            &mut pending,
-                            &mut roster,
-                            event,
-                            &ws_tx,
-                        );
+                        handle_dave_event(pacer.dave_mut(), &mut roster, event, &ws_tx);
                         let took = started.elapsed();
                         if took > FRAME_DURATION {
                             tracing::warn!(
