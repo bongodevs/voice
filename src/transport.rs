@@ -1,9 +1,9 @@
 //! Transport encryption for the voice UDP packets, layered under DAVE: the Opus frame is
 //! DAVE-encrypted first, then encrypted here before it goes after the RTP header.
 
-use aes_gcm::aead::{AeadInPlace, KeyInit, Nonce};
+use aes_gcm::aead::{AeadInOut, KeyInit, Nonce};
 use aes_gcm::Aes256Gcm;
-use chacha20poly1305::{Key as XKey, XChaCha20Poly1305};
+use chacha20poly1305::XChaCha20Poly1305;
 
 /// Encrypts an RTP payload for transport, in place, inside the packet buffer.
 pub trait TransportCipher: Send {
@@ -21,7 +21,7 @@ pub trait TransportCipher: Send {
 
 /// Encrypt in place with a 32-bit big-endian counter nonce, then append the 16-byte tag and the
 /// 4-byte counter suffix the receiver needs to rebuild the nonce.
-fn encrypt_rtpsize<C: AeadInPlace>(
+fn encrypt_rtpsize<C: AeadInOut>(
     cipher: &C,
     counter: &mut u32,
     packet: &mut Vec<u8>,
@@ -36,7 +36,7 @@ fn encrypt_rtpsize<C: AeadInPlace>(
 
     let (aad, msg) = packet.split_at_mut(header_len);
     let tag = cipher
-        .encrypt_in_place_detached(&nonce, aad, msg)
+        .encrypt_inout_detached(&nonce, aad, msg.into())
         .map_err(|_| fail)?;
     packet.extend_from_slice(tag.as_slice());
     packet.extend_from_slice(&suffix);
@@ -96,11 +96,10 @@ impl XChaCha20Poly1305RtpSize {
 
     /// Create a cipher from Discord's 32-byte secret key.
     pub fn new(secret_key: &[u8]) -> Result<Self, &'static str> {
-        if secret_key.len() != 32 {
-            return Err("secret key must be 32 bytes for XChaCha20-Poly1305");
-        }
+        let cipher = XChaCha20Poly1305::new_from_slice(secret_key)
+            .map_err(|_| "secret key must be 32 bytes for XChaCha20-Poly1305")?;
         Ok(Self {
-            cipher: XChaCha20Poly1305::new(XKey::from_slice(secret_key)),
+            cipher,
             nonce_counter: 0,
         })
     }
@@ -217,9 +216,10 @@ mod tests {
         nonce_bytes[..4].copy_from_slice(suffix);
 
         let dec = Aes256Gcm::new_from_slice(&key).unwrap();
+        let nonce = GcmNonce::from(nonce_bytes);
         let plain = dec
             .decrypt(
-                GcmNonce::from_slice(&nonce_bytes),
+                &nonce,
                 Payload {
                     msg: ct_and_tag,
                     aad: &header,
@@ -247,10 +247,11 @@ mod tests {
         let mut nonce_bytes = [0u8; 24];
         nonce_bytes[..4].copy_from_slice(suffix);
 
-        let dec = XChaCha20Poly1305::new(XKey::from_slice(&key));
+        let dec = XChaCha20Poly1305::new_from_slice(&key).unwrap();
+        let nonce = XNonce::from(nonce_bytes);
         let plain = dec
             .decrypt(
-                XNonce::from_slice(&nonce_bytes),
+                &nonce,
                 Payload {
                     msg: ct_and_tag,
                     aad: &header,
